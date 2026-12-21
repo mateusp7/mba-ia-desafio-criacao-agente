@@ -90,10 +90,19 @@ def listar_visitantes(apartamento: str) -> list[dict]:
         return [dict(visitante) for visitante in visitantes]
 
 
-def consultar_visitantes(tool_context: ToolContext) -> dict:
-    """Lista as autorizações de visita do apartamento da sessão."""
+def consultar_visitantes(
+    tool_context: ToolContext, apartamento_solicitado: str | None = None
+) -> dict:
+    """Lista as autorizações de visita do apartamento da sessão.
+
+    Args:
+        apartamento_solicitado: Unidade sobre a qual o morador pediu informações.
+            Omitir se ele pediu as próprias visitas sem indicar a unidade.
+    """
     apartamento = tool_context.state.get("apartamento")
     if apartamento not in APARTAMENTOS:
         return {"status": "sessao_invalida"}
+    if apartamento_solicitado is not None and apartamento_solicitado != apartamento:
+        return {"status": "apartamento_fora_da_sessao"}
 
     return {"visitantes": listar_visitantes(apartamento)}

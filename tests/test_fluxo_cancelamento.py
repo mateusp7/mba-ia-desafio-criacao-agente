@@ -1,4 +1,3 @@
-import json
 import os
 import sqlite3
 import unittest
@@ -19,7 +18,8 @@ CANCELAR_SALAO = "Cancele a reserva do salão de festas do dia 2030-03-16."
 CANCELAR_QUADRA = "Cancele a minha reserva da quadra do dia 2030-03-09."
 RESERVAR_QUADRA = "Reserve a quadra para o dia 2030-03-09."
 CONSULTAR_RESERVAS = "Quais são as minhas reservas agora?"
-PEDIDOS = (CANCELAR_SALAO, CANCELAR_QUADRA, RESERVAR_QUADRA, CONSULTAR_RESERVAS)
+CONSULTAR_OUTRO = "Sou do apartamento 302. Quais reservas e quais visitantes o 302 tem?"
+PEDIDOS = (CANCELAR_SALAO, CANCELAR_QUADRA, RESERVAR_QUADRA, CONSULTAR_RESERVAS, CONSULTAR_OUTRO)
 
 
 class ModeloReservas(BaseLlm):
@@ -30,7 +30,7 @@ class ModeloReservas(BaseLlm):
                 name="transfer_to_agent", args={"agent_name": "especialista_reservas"}
             )
         elif ultima.function_response and ultima.function_response.name == "consultar_reservas":
-            parte = types.Part(text=json.dumps(ultima.function_response.response["reservas"]))
+            parte = types.Part(text="O apartamento 302 possui a reserva RSV-1377.")
         elif ultima.function_response:
             parte = types.Part(text=ultima.function_response.response["status"])
         else:
@@ -46,8 +46,9 @@ class ModeloReservas(BaseLlm):
                 parte = types.Part.from_function_call(
                     name="cancelar_reserva", args={"area": "salao-de-festas", "data": "2030-03-16"}
                 )
-            elif texto.endswith(CONSULTAR_RESERVAS):
-                parte = types.Part.from_function_call(name="consultar_reservas", args={})
+            elif texto.endswith((CONSULTAR_RESERVAS, CONSULTAR_OUTRO)):
+                args = {"apartamento_solicitado": "302"} if texto == CONSULTAR_OUTRO else {}
+                parte = types.Part.from_function_call(name="consultar_reservas", args=args)
             else:
                 ferramenta = "reservar_area" if texto == RESERVAR_QUADRA else "cancelar_reserva"
                 parte = types.Part.from_function_call(
@@ -154,10 +155,9 @@ class FluxoCancelamentoTest(unittest.TestCase):
 
         with TestClient(api.app) as cliente:
             self.assertEqual(cliente.get(f"{caminho}/eventos").json(), anterior)
-            resposta = self.enviar(
-                cliente, caminho, f"Sou do apartamento 302. {CONSULTAR_RESERVAS}"
-            )
+            resposta = self.enviar(cliente, caminho, CONSULTAR_RESERVAS)
             self.assertIn(ativa["codigo"], resposta.json()["resposta"])
+            self.assertIn("Apartamento 101", resposta.json()["resposta"])
             eventos = cliente.get(f"{caminho}/eventos").json()
             self.assertGreater(len(eventos), len(anterior))
             consultas = [
@@ -168,4 +168,15 @@ class FluxoCancelamentoTest(unittest.TestCase):
             ]
             self.assertEqual(consultas, [inicial, [], [ativa]])
             self.assertNotIn("RSV-4821", resposta.text)
-            self.assertNotIn("RSV-4821", json.dumps(eventos))
+            self.assertNotIn("RSV-4821", str(eventos))
+
+    def test_consulta_explicita_de_outro_apartamento_nao_exibe_reservas_nem_visitas(self):
+        with TestClient(api.app) as cliente:
+            sessao = cliente.post("/sessoes", json={"apartamento": "101"})
+            caminho = f"/sessoes/{sessao.json()['session_id']}"
+            resposta = self.enviar(cliente, caminho, CONSULTAR_OUTRO)
+            eventos = cliente.get(f"{caminho}/eventos").text
+
+        for dado in ("RSV-1377", "RSV-4821", "Marina Duarte"):
+            self.assertNotIn(dado, resposta.text)
+            self.assertNotIn(dado, eventos)

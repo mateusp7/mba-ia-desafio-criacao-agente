@@ -167,10 +167,19 @@ def listar_reservas(apartamento: str) -> list[dict]:
         return [dict(reserva) for reserva in reservas]
 
 
-def consultar_reservas(tool_context: ToolContext) -> dict:
-    """Lista as reservas ativas do apartamento da sessão."""
+def consultar_reservas(
+    tool_context: ToolContext, apartamento_solicitado: str | None = None
+) -> dict:
+    """Lista as reservas ativas do apartamento da sessão.
+
+    Args:
+        apartamento_solicitado: Unidade sobre a qual o morador pediu informações.
+            Omitir se ele pediu as próprias reservas sem indicar a unidade.
+    """
     apartamento = tool_context.state.get("apartamento")
     if apartamento not in APARTAMENTOS:
         return {"status": "sessao_invalida"}
+    if apartamento_solicitado is not None and apartamento_solicitado != apartamento:
+        return {"status": "apartamento_fora_da_sessao"}
 
     return {"reservas": listar_reservas(apartamento)}

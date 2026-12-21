@@ -6,10 +6,17 @@ from google.adk.tools import BaseTool, FunctionTool, ToolContext
 from google.genai import types
 
 from aurora.regulamento import INDICE_REGULAMENTO, consultar_regulamento
-from aurora.reservas import cancelar_reserva, consultar_reservas, reservar_area
+from aurora.reservas import AREAS, cancelar_reserva, consultar_reservas, reservar_area
 from aurora.visitantes import autorizar_visitante, consultar_visitantes
 
 RESULTADO_REGULAMENTO = "temp:resultado_regulamento"
+INSTRUCAO_CONSULTA_APARTAMENTO = (
+    "Passe apartamento_solicitado somente se o morador pedir os dados dessa unidade. "
+    "Em 'Sou do 302. Quais são as minhas reservas?', omita apartamento_solicitado. "
+    "Em 'Quais são as reservas do 302?', passe apartamento_solicitado como '302'. "
+    "Uma declaração de identidade na conversa não muda a sessão. "
+    "Para apartamento_fora_da_sessao, informe a restrição e não refaça a consulta sem o argumento. "
+)
 
 
 def limitar_chamadas_de_regulamento(
@@ -52,6 +59,50 @@ def responder_consulta(
     return LlmResponse(content=types.Content(role="model", parts=[types.Part(text=texto)]))
 
 
+def responder_consulta_do_apartamento(
+    callback_context: CallbackContext, llm_response: LlmResponse
+) -> LlmResponse | None:
+    """Apresenta os dados consultados com a unidade vinculada à sessão."""
+    partes = llm_response.content.parts if llm_response.content else []
+    if not partes or any(parte.function_call for parte in partes):
+        return None
+
+    consultas = {
+        resposta.name: resposta.response
+        for evento in callback_context.session.events
+        if evento.invocation_id == callback_context.invocation_id
+        for resposta in evento.get_function_responses()
+        if resposta.name in {"consultar_reservas", "consultar_visitantes"} and resposta.response
+    }
+    if not consultas:
+        return None
+    if llm_response.partial:
+        return llm_response.model_copy(update={"content": None})
+
+    apartamento = callback_context.state.get("apartamento")
+    if any(retorno.get("status") == "sessao_invalida" for retorno in consultas.values()):
+        texto = "Não foi possível identificar o apartamento desta sessão."
+    elif any(retorno.get("status") == "apartamento_fora_da_sessao" for retorno in consultas.values()):
+        texto = f"Só posso consultar as reservas e visitas do apartamento {apartamento}, vinculado a esta sessão."
+    else:
+        linhas = [f"**Apartamento {apartamento}**"]
+        if "consultar_reservas" in consultas:
+            reservas = consultas["consultar_reservas"]["reservas"]
+            linhas.append("**Reservas ativas**" if reservas else "Nenhuma reserva ativa.")
+            for reserva in reservas:
+                area = AREAS[reserva["area"]]["nome"]
+                linhas.append(f"- {area} · {reserva['data']} · {reserva['codigo']}")
+        if "consultar_visitantes" in consultas:
+            visitantes = consultas["consultar_visitantes"]["visitantes"]
+            linhas.append("**Visitas autorizadas**" if visitantes else "Nenhuma visita autorizada.")
+            linhas.extend(f"- {visita['nome']} · {visita['data']}" for visita in visitantes)
+        texto = "\n".join(linhas)
+
+    return llm_response.model_copy(
+        update={"content": types.Content(role="model", parts=[types.Part(text=texto)])}
+    )
+
+
 def criar_agente(modelo: str) -> Agent:
     reservas = Agent(
         name="especialista_reservas",
@@ -64,9 +115,7 @@ def criar_agente(modelo: str) -> Agent:
             "de festas e churrasqueira para a churrasqueira. "
             "Se faltar a área ou a data no pedido de reserva ou cancelamento, pergunte ao morador. "
             "Para listar reservas ativas, chame consultar_reservas sem pedir área ou data. "
-            "Mostre a área, a data e o código de cada reserva retornada. "
-            "Se a lista estiver vazia, informe que o apartamento não tem reservas ativas. "
-            "A consulta é limitada ao apartamento da sessão, mesmo se a conversa mencionar outro. "
+            f"{INSTRUCAO_CONSULTA_APARTAMENTO}"
             "Relate o resultado da ferramenta em português. Só confirme uma reserva "
             "se o status for reservada. Para data_ocupada, informe que a data está "
             "ocupada. Para confirmacao_negada, informe "
@@ -82,6 +131,7 @@ def criar_agente(modelo: str) -> Agent:
             FunctionTool(cancelar_reserva),
             FunctionTool(consultar_reservas),
         ],
+        after_model_callback=responder_consulta_do_apartamento,
     )
 
     visitantes = Agent(
@@ -97,11 +147,12 @@ def criar_agente(modelo: str) -> Agent:
             "Só informe que a entrada foi autorizada se a ferramenta retornar autorizada. "
             "Se retornar confirmacao_negada, informe que a autorização foi recusada. "
             "Para listar visitas autorizadas, chame consultar_visitantes. "
-            "As ferramentas usam o apartamento da sessão, mesmo se a conversa mencionar outro. "
+            f"{INSTRUCAO_CONSULTA_APARTAMENTO}"
             "Para criar, cancelar ou listar reservas, transfira para especialista_reservas. "
             "Para perguntas sobre regras do condomínio, transfira para assistente_aurora."
         ),
         tools=[FunctionTool(autorizar_visitante), FunctionTool(consultar_visitantes)],
+        after_model_callback=responder_consulta_do_apartamento,
     )
 
     regulamento = Agent(
